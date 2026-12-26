@@ -1,3 +1,5 @@
+import asyncio
+import time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,9 +15,16 @@ from hummingbot.connector.derivative.hyro_perpetual import (
 from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_api_order_book_data_source import (
     HyroPerpetualAPIOrderBookDataSource,
 )
+from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_guard import (
+    DAY_MS,
+    GuardSettings,
+    LossStatus,
+    held_over_midnight,
+    opening_equity,
+)
 from hummingbot.connector.derivative.position import Position
 from hummingbot.core.api_throttler.data_types import RateLimit
-from hummingbot.core.data_type.common import PositionMode, PositionSide
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PositionSide, TradeType
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderUpdate
 from hummingbot.core.data_type.order_book_tracker_data_source import OrderBookTrackerDataSource
 from hummingbot.core.utils.async_utils import safe_ensure_future
@@ -40,6 +49,15 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         trading_required: bool = True,
         domain: str = CONSTANTS.DEFAULT_DOMAIN,
     ):
+        self.guard_settings = GuardSettings.from_env()
+        self._rate_limited_pairs = set(trading_pairs or [])
+        self._loss_lock = asyncio.Lock()
+        self._loss_status: Optional[LossStatus] = None
+        self._loss_status_time = float("-inf")
+        self._breached_day: Optional[int] = None
+        self._peak_equity: Tuple[int, Decimal] = (0, Decimal("0"))
+        self._midnight_prices: Dict[Tuple[int, str], Decimal] = {}
+        self._own_stops: Dict[Tuple[str, int], Decimal] = {}
         super().__init__(
             balance_asset_limit=balance_asset_limit,
             rate_limits_share_pct=rate_limits_share_pct,
@@ -145,6 +163,8 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=position_msg["symbol"])
         self._apply_position(trading_pair, position_msg)
         safe_ensure_future(self._update_balances())
+        if self.guard_settings.starting_balance and Decimal(str(position_msg["size"] or "0")):
+            safe_ensure_future(self._refresh_after_position_event())
 
     def _apply_position(self, trading_pair: str, data: Dict[str, Any]):
         # A flat leg has an empty side, so in hedge mode only positionIdx tells which leg was closed.
@@ -211,3 +231,189 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         # Hyro has no v5/account/transaction-log, so funding payments cannot be itemised. They still reach the
         # wallet balance; (0, -1, -1) is the base class's "no payment known" value.
         return 0, Decimal("-1"), Decimal("-1")
+
+    async def _api_request(self, path_url, *args, trading_pair: Optional[str] = None, **kwargs) -> Dict[str, Any]:
+        # hummingbot-api starts connectors without trading pairs, and Bybit's limits only cover those given at start.
+        if trading_pair is not None and trading_pair not in self._rate_limited_pairs:
+            self._throttler.add_rate_limits(bybit_web_utils.build_rate_limits([trading_pair]))
+            self._rate_limited_pairs.add(trading_pair)
+        return await super()._api_request(path_url, *args, trading_pair=trading_pair, **kwargs)
+
+    # === Loss guard ===
+
+    async def _place_order(
+        self,
+        order_id: str,
+        trading_pair: str,
+        amount: Decimal,
+        trade_type: TradeType,
+        order_type: OrderType,
+        price: Decimal,
+        position_action: PositionAction = PositionAction.NIL,
+        **kwargs,
+    ) -> Tuple[str, float]:
+        if position_action != PositionAction.CLOSE:
+            # Any failure to read the losses also ends up here as an exception, and the order is not sent.
+            breach = await self.loss_breach()
+            if breach:
+                raise IOError(f"Hyro guard: new positions are blocked, {breach}")
+        return await super()._place_order(
+            order_id, trading_pair, amount, trade_type, order_type, price, position_action, **kwargs)
+
+    async def loss_breach(self, max_age: float = CONSTANTS.LOSS_STATUS_MAX_AGE) -> Optional[str]:
+        """Why trading is blocked, or None. A limit that was reached keeps trading blocked until 00:00 UTC."""
+        breach = (await self.loss_status(max_age)).breach
+        if breach is None and self._breached_day == self._today():
+            return "a loss limit was reached earlier today (UTC)"
+        return breach
+
+    @staticmethod
+    def _today() -> int:
+        return int(time.time() * 1000) // DAY_MS
+
+    async def loss_status(self, max_age: float = CONSTANTS.LOSS_STATUS_MAX_AGE) -> LossStatus:
+        """Losses against the guard's limits. Every refresh also makes sure that open positions have a stop on Hyro."""
+        if not self.guard_settings.starting_balance:
+            raise ValueError("Hyro guard: set HYRO_STARTING_BALANCE to the starting balance of the Hyro account")
+        oldest = time.monotonic() - max_age
+        async with self._loss_lock:
+            if self._loss_status is None or self._loss_status_time < oldest:
+                started = time.monotonic()
+                positions = await self._open_positions()
+                self._loss_status = await self._request_loss_status(positions)
+                self._loss_status_time = started
+                if self._loss_status.breach:
+                    self._breached_day = self._today()
+                await self._place_stops(positions)
+            return self._loss_status
+
+    async def close_everything(self) -> int:
+        """Cancels all orders and closes all positions of the account, whoever opened them. Returns how many were open."""
+        await self._guard_post(CONSTANTS.CANCEL_ALL_PATH_URL, {"settleCoin": CONSTANTS.COLLATERAL_TOKEN})
+        positions = await self._open_positions()
+        for position in positions:
+            await self._close_position(position)
+        return len(positions)
+
+    async def _refresh_after_position_event(self):
+        try:
+            await self.loss_status(max_age=0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger().exception("Hyro guard: could not check the stop of a changed position")
+
+    async def _open_positions(self) -> List[Dict[str, Any]]:
+        positions = await self._guard_pages(
+            BYBIT_CONSTANTS.GET_POSITIONS_PATH_URL, {"settleCoin": CONSTANTS.COLLATERAL_TOKEN, "limit": 200})
+        return [position for position in positions if Decimal(position["size"] or "0")]
+
+    async def _request_loss_status(self, positions: List[Dict[str, Any]]) -> LossStatus:
+        today = self._today()
+        midnight = today * DAY_MS
+        response = await self._api_get(
+            path_url=BYBIT_CONSTANTS.GET_WALLET_BALANCE_PATH_URL,
+            params={"accountType": "UNIFIED"},
+            is_auth_required=True)
+        self._validate_exchange_response(response)
+        account = response["result"]["list"][0]
+        equity = Decimal(account["totalEquity"])
+
+        # Newest first. Hyro ignores startTime here.
+        closed_today = await self._guard_pages(
+            CONSTANTS.CLOSED_PNL_PATH_URL, {"limit": 100}, keep=lambda trade: int(trade["updatedTime"]) >= midnight)
+        held = held_over_midnight(positions, closed_today, midnight)
+        prices = {symbol: await self._midnight_price(symbol, midnight) for symbol, _, _ in held}
+        reference = opening_equity(Decimal(account["totalWalletBalance"]), closed_today, held, prices)
+
+        if self.guard_settings.trailing_drawdown:
+            peak_day, peak = self._peak_equity
+            reference = max(reference, equity, peak if peak_day == today else reference)
+            self._peak_equity = (today, reference)
+
+        settings = self.guard_settings
+        return LossStatus(
+            daily_loss=reference - equity,
+            daily_limit=settings.allowance(settings.daily_loss_pct),
+            total_loss=settings.starting_balance - equity,
+            total_limit=settings.allowance(settings.total_loss_pct))
+
+    async def _midnight_price(self, symbol: str, midnight: int) -> Decimal:
+        key = (midnight, symbol)
+        if key not in self._midnight_prices:
+            response = await self._api_get(
+                path_url=CONSTANTS.KLINE_PATH_URL,
+                params={"category": "linear", "symbol": symbol, "interval": "1",
+                        "startTime": midnight, "endTime": midnight + 5 * 60 * 1000, "limit": 5})
+            self._validate_exchange_response(response)
+            candles = response["result"]["list"]
+            if not candles:
+                raise IOError(f"Hyro guard: no price for {symbol} at 00:00 UTC")
+            self._midnight_prices[key] = Decimal(min(candles, key=lambda candle: int(candle[0]))[1])
+        return self._midnight_prices[key]
+
+    async def _place_stops(self, positions: List[Dict[str, Any]]):
+        for position in positions:
+            try:
+                await self._place_stop(position)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger().exception(f"Hyro guard: {position['symbol']} has no up-to-date stop on Hyro")
+
+    async def _place_stop(self, position: Dict[str, Any]):
+        symbol, position_idx, is_long = position["symbol"], int(position["positionIdx"]), position["side"] == "Buy"
+        trading_pair = await self.trading_pair_associated_to_exchange_symbol(symbol=symbol)
+        if trading_pair not in self.trading_rules:
+            await self._update_trading_rules()
+        stop = self.quantize_order_price(trading_pair, self.guard_settings.stop_price(
+            Decimal(position["avgPrice"]), Decimal(position["size"]), is_long))
+        current = Decimal(position["stopLoss"] or "0")
+        if current == stop:
+            return
+        is_tighter = current > stop if is_long else current < stop
+        if current and is_tighter and current != self._own_stops.get((symbol, position_idx)):
+            return  # Somebody chose a closer stop.
+        response = await self._api_post(
+            path_url=CONSTANTS.TRADING_STOP_PATH_URL,
+            data={"category": "linear", "symbol": symbol, "positionIdx": position_idx,
+                  "tpslMode": "Full", "stopLoss": f"{stop:f}"},
+            is_auth_required=True)
+        if response["retCode"] == CONSTANTS.RET_CODE_STOP_ALREADY_PASSED:
+            self.logger().warning(f"Hyro guard: closing {symbol}, the price is already past its stop at {stop:f}")
+            await self._close_position(position)
+            return
+        self._validate_exchange_response(response)
+        self._own_stops[(symbol, position_idx)] = stop
+        self.logger().info(f"Hyro guard: stop for {symbol} placed on Hyro at {stop:f}")
+
+    async def _close_position(self, position: Dict[str, Any]):
+        await self._guard_post(BYBIT_CONSTANTS.PLACE_ACTIVE_ORDER_PATH_URL, {
+            "symbol": position["symbol"],
+            "side": "Sell" if position["side"] == "Buy" else "Buy",
+            "orderType": "Market",
+            "qty": position["size"],
+            "reduceOnly": True,
+            "positionIdx": int(position["positionIdx"]),
+            "orderLinkId": f"hyroguard{time.time_ns()}",
+        })
+
+    async def _guard_post(self, path_url: Dict[str, str], data: Dict[str, Any]):
+        response = await self._api_post(path_url=path_url, data={"category": "linear", **data}, is_auth_required=True)
+        self._validate_exchange_response(response)
+
+    async def _guard_pages(self, path_url: Dict[str, str], params: Dict[str, Any], keep=lambda row: True) -> List[Dict]:
+        """Reads all pages, or up to the first row that is not wanted."""
+        rows, cursor = [], ""
+        while True:
+            response = await self._api_get(
+                path_url=path_url,
+                params={"category": "linear", **params, **({"cursor": cursor} if cursor else {})},
+                is_auth_required=True)
+            self._validate_exchange_response(response)
+            page = response["result"]["list"]
+            wanted = [row for row in page if keep(row)]
+            rows += wanted
+            cursor = response["result"].get("nextPageCursor")
+            if not cursor or not page or len(wanted) < len(page):
+                return rows
