@@ -2,7 +2,7 @@
 The rules of a HyroTrader account. Its limits are saved with its API key and everything else is read from the account
 itself, so the API and every bot container reach the same answer without sharing state, also after a restart.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -84,6 +84,36 @@ class GuardSettings:
         return self.starting_balance * self.daily_profit_stop_pct / 100 if self.daily_profit_stop_pct else None
 
 
+# Symbol and position index. In one-way mode, orders on both sides belong to the same position.
+PositionKey = Tuple[str, int]
+
+
+@dataclass(frozen=True)
+class Exposure:
+    """Values in USDT of a position (negative if short) and of the open orders that are not reduce-only."""
+
+    position: Decimal = Decimal("0")
+    buys: Decimal = Decimal("0")
+    sells: Decimal = Decimal("0")
+
+    @property
+    def largest(self) -> Decimal:
+        """Value of the position if the worse side fills. An order that closes the position adds nothing."""
+        return max(abs(self.position), self.position + self.buys, self.sells - self.position)
+
+    def with_order(self, value: Decimal, is_buy: bool) -> "Exposure":
+        return replace(self, buys=self.buys + value) if is_buy else replace(self, sells=self.sells + value)
+
+
+@dataclass(frozen=True)
+class PendingOrder:
+    key: PositionKey
+    is_buy: bool
+    value: Decimal
+    leverage: Decimal
+    accepted: float = float("inf")
+
+
 @dataclass(frozen=True)
 class AccountStatus:
     daily_loss: Decimal
@@ -91,8 +121,8 @@ class AccountStatus:
     total_loss: Decimal
     total_limit: Decimal
     closed_profit: Decimal  # Of today.
-    position_value: Decimal  # Includes open orders, like the margin.
-    margin: Decimal
+    exposures: Dict[PositionKey, "Exposure"]
+    margin: Decimal  # Of positions and open orders.
 
     @property
     def breach(self) -> Optional[str]:
@@ -103,11 +133,28 @@ class AccountStatus:
         return None
 
 
-def open_order_value(orders: List[Dict[str, Any]]) -> Decimal:
-    """Value of the orders that could still open a position."""
-    return sum(
-        (Decimal(order["leavesQty"] or "0") * Decimal(order["price"] or order["triggerPrice"] or "0")
-         for order in orders if not order["reduceOnly"]), Decimal("0"))
+def read_exposures(positions: List[Dict[str, Any]], orders: List[Dict[str, Any]]) -> Dict[PositionKey, Exposure]:
+    exposures = {}
+    for position in positions:
+        value = Decimal(position["positionValue"])
+        exposures[(position["symbol"], int(position["positionIdx"]))] = Exposure(
+            position=value if position["side"] == "Buy" else -value)
+    for order in orders:
+        if not order["reduceOnly"]:
+            key = (order["symbol"], int(order["positionIdx"]))
+            value = Decimal(order["leavesQty"] or "0") * Decimal(order["price"] or order["triggerPrice"] or "0")
+            exposures[key] = exposures.get(key, Exposure()).with_order(value, order["side"] == "Buy")
+    return exposures
+
+
+def value_and_margin(status: AccountStatus, pending: List[PendingOrder]) -> Tuple[Decimal, Decimal]:
+    """Value of all positions and the margin in use if these orders were added to the account."""
+    exposures, margin = dict(status.exposures), status.margin
+    for order in pending:
+        before = exposures.get(order.key, Exposure())
+        after = exposures[order.key] = before.with_order(order.value, order.is_buy)
+        margin += (after.largest - before.largest) / order.leverage
+    return sum((exposure.largest for exposure in exposures.values()), Decimal("0")), margin
 
 
 def held_over_midnight(

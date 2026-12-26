@@ -14,7 +14,7 @@ from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_derivative im
 from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_guard import DAY_MS, GuardSettings
 from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_utils import HyroPerpetualConfigMap
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import OrderType, PositionAction, TradeType
+from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, TradeType
 
 MIDNIGHT = int(time.time() * 1000) // DAY_MS * DAY_MS
 YESTERDAY = str(MIDNIGHT - 1000)
@@ -29,6 +29,11 @@ def position(**changes):
 def trade(net_pnl, **changes):
     return {"avgEntryPrice": "50000", "netPnl": net_pnl, "openedTime": TODAY, "qty": "0.001", "side": "Sell",
             "symbol": "BTCUSDT", "updatedTime": TODAY, **changes}
+
+
+def order(quantity, **changes):
+    return {"leavesQty": quantity, "positionIdx": 0, "price": "50000", "reduceOnly": False, "side": "Buy",
+            "symbol": "BTCUSDT", "triggerPrice": "", **changes}
 
 
 # The rules of Hyro's 5000 USDT trial.
@@ -63,19 +68,20 @@ class HyroPerpetualGuardTests(IsolatedAsyncioWrapperTestCase):
             {"list": list(positions), "nextPageCursor": ""}), repeat=repeat)
 
     @staticmethod
-    def mock_market(api, leverage="10"):
+    def mock_market(api, leverage="10", **changes):
         api.get(url("v5/market/tickers"), body=ok({"list": [{"lastPrice": "50000"}]}), repeat=True)
         api.get(re.compile(re.escape(BASE_URL) + r"v5/position/list\?.*symbol=.*"), body=ok(
-            {"list": [position(size="0", side="", leverage=leverage)]}), repeat=True)
+            {"list": [position(**{"size": "0", "side": "", "leverage": leverage, **changes})]}), repeat=True)
 
     @staticmethod
     def posted(api, path):
         return [json.loads(call.kwargs["data"]) for (method, address), calls in api.requests.items()
                 if method == "POST" and address.path == f"/{path}" for call in calls]
 
-    async def place(self, connector, action=PositionAction.OPEN, amount="0.001", pair="BTC-USDT", order_id="id"):
+    async def place(self, connector, action=PositionAction.OPEN, amount="0.001", pair="BTC-USDT", order_id="id",
+                    side=TradeType.BUY, order_type=OrderType.LIMIT):
         return await connector._place_order(
-            order_id, pair, Decimal(amount), TradeType.BUY, OrderType.LIMIT, Decimal("50000"), action)
+            order_id, pair, Decimal(amount), side, order_type, Decimal("50000"), action)
 
     @aioresponses()
     async def test_losses_match_the_figures_hyro_reports(self, api):
@@ -185,9 +191,10 @@ class HyroPerpetualGuardTests(IsolatedAsyncioWrapperTestCase):
 
     @aioresponses()
     async def test_only_the_accounts_coins_can_be_opened(self, api):
+        self.mock_market(api)
         with self.assertRaisesRegex(IOError, "may only trade BTC,ETH, not DOGE"):
             await self.place(self.connector, pair="DOGE-USDT")
-        self.assertEqual({}, dict(api.requests))
+        self.assertEqual([], self.posted(api, "v5/order/create"))
         api.post(url("v5/order/create"), body=ok({"orderId": "1"}))
         await self.place(self.connector, PositionAction.CLOSE, pair="DOGE-USDT")
         self.assertTrue(GuardSettings(coins="all").allows_coin("DOGE"))
@@ -199,15 +206,71 @@ class HyroPerpetualGuardTests(IsolatedAsyncioWrapperTestCase):
         self.mock_market(api)
         # 300 in a position, 100 in an order that opens and one that only closes.
         self.mock_account(api, "5000", positions=[position(positionValue="300", stopLoss="49900")], orders=[
-            {"leavesQty": "0.002", "price": "50000", "triggerPrice": "", "reduceOnly": False},
-            {"leavesQty": "0.006", "price": "", "triggerPrice": "49900", "reduceOnly": True}], repeat=True)
+            order("0.002"),
+            order("0.006", side="Sell", price="", triggerPrice="49900", reduceOnly=True)], repeat=True)
         with self.assertRaisesRegex(IOError, "550.00 USDT, more than 500.00"):
             await self.place(connector, amount="0.003")
         # Two orders sent together fit one by one, but not both.
         results = await asyncio.gather(*(
-            connector._reserve_order(order_id, "BTC-USDT", Decimal("0.0015"), Decimal("50000")) for order_id in "ab"),
+            connector._reserve_order(
+                order_id, "BTC-USDT", Decimal("0.0015"), TradeType.BUY, Decimal("50000"), PositionAction.OPEN, Decimal("10"))
+            for order_id in "ab"),
             return_exceptions=True)
         self.assertEqual([None, IOError], [result and type(result) for result in results])
+
+    @aioresponses()
+    async def test_strategies_can_always_close(self, api):
+        # In one-way mode their closing orders carry PositionAction.OPEN. Here every rule speaks against a new position.
+        connector = self.create_connector(**TRIAL, max_position_value="50", coins="SOL")
+        self.mock_market(api, size="0.001", side="Buy")
+        self.mock_account(api, "4700", closed=[trade("300")], positions=[position(stopLoss="49900")], repeat=True)
+        api.post(url("v5/order/create"), body=ok({"orderId": "1"}), repeat=True)
+        for order_type in (OrderType.MARKET, OrderType.LIMIT):
+            await self.place(connector, side=TradeType.SELL, order_type=order_type)
+        self.assertEqual(
+            [("Sell", True), ("Sell", True)],
+            [(sent["side"], sent["reduceOnly"]) for sent in self.posted(api, "v5/order/create")])
+        # More than the position would open one on the other side, the same side would add to it.
+        for changes in ({"side": TradeType.SELL, "amount": "0.002"}, {"side": TradeType.BUY}):
+            for order_type in (OrderType.MARKET, OrderType.LIMIT):
+                with self.assertRaisesRegex(IOError, "Hyro guard"):
+                    await self.place(connector, order_type=order_type, **changes)
+        self.assertEqual(2, len(self.posted(api, "v5/order/create")))
+
+    @aioresponses()
+    async def test_a_strategy_can_close_while_the_account_cannot_be_read(self, api):
+        self.mock_market(api, size="0.001", side="Sell")
+        api.get(url("v5/order/realtime"), status=500, repeat=True)
+        api.post(url("v5/order/create"), body=ok({"orderId": "1"}), repeat=True)
+        await self.place(self.connector, order_type=OrderType.MARKET)
+        await self.place(self.connector)
+        self.assertEqual([True, True], [sent["reduceOnly"] for sent in self.posted(api, "v5/order/create")])
+
+    @aioresponses()
+    async def test_orders_that_close_do_not_use_up_the_cap(self, api):
+        connector = self.create_connector(**TRIAL, max_position_value="120")
+        self.mock_market(api, size="0.001", side="Buy")
+        # A take profit without reduce-only, the way strategies place it.
+        self.mock_account(api, "5000", positions=[position(stopLoss="49900")], orders=[order("0.001", side="Sell")],
+                          repeat=True)
+        api.post(url("v5/order/create"), body=ok({"orderId": "1"}), repeat=True)
+        await self.place(connector)
+        self.assertFalse(self.posted(api, "v5/order/create")[0]["reduceOnly"])
+        # 0.001 long, and 0.004 to sell if all of it fills: 0.003 short.
+        with self.assertRaisesRegex(IOError, "150.00 USDT, more than 120.00"):
+            await self.place(connector, side=TradeType.SELL, amount="0.003", order_id="other")
+
+    @aioresponses()
+    async def test_hedge_mode_keeps_both_sides_apart(self, api):
+        connector = self.create_connector(**TRIAL, max_position_value="75")
+        connector._perpetual_trading.set_position_mode(PositionMode.HEDGE)
+        api.get(re.compile(re.escape(BASE_URL) + r"v5/position/list\?.*symbol=.*"), body=ok({"list": [
+            position(positionIdx=1), position(positionIdx=2, side="", size="0")]}), repeat=True)
+        api.get(url("v5/market/tickers"), body=ok({"list": [{"lastPrice": "50000"}]}), repeat=True)
+        self.mock_account(api, "5000", positions=[position(positionIdx=1, stopLoss="49900")], repeat=True)
+        # Selling to open is a second position there, not the end of the first.
+        with self.assertRaisesRegex(IOError, "100.00 USDT, more than 75.00"):
+            await self.place(connector, side=TradeType.SELL, order_type=OrderType.MARKET)
 
     @aioresponses()
     async def test_a_failed_order_does_not_use_up_the_cap(self, api):

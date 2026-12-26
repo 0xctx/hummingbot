@@ -1,5 +1,6 @@
 import asyncio
 import time
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,9 +20,11 @@ from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_guard import 
     DAY_MS,
     AccountStatus,
     GuardSettings,
+    PendingOrder,
     held_over_midnight,
-    open_order_value,
     opening_equity,
+    read_exposures,
+    value_and_margin,
 )
 from hummingbot.connector.derivative.position import Position
 from hummingbot.core.api_throttler.data_types import RateLimit
@@ -57,8 +60,8 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         self._account_status: Optional[AccountStatus] = None
         self._account_status_time = float("-inf")
         self._breached_day: Optional[int] = None
-        # Orders the last reading of the account may not include yet: value, margin and when they were accepted.
-        self._recent_orders: Dict[str, Tuple[Decimal, Decimal, float]] = {}
+        # Orders the last reading of the account may not include yet.
+        self._recent_orders: Dict[str, PendingOrder] = {}
         self._midnight_prices: Dict[Tuple[int, str], Decimal] = {}
         self._own_stops: Dict[Tuple[str, int], Decimal] = {}
         super().__init__(
@@ -255,64 +258,93 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         position_action: PositionAction = PositionAction.NIL,
         **kwargs,
     ) -> Tuple[str, float]:
-        if position_action == PositionAction.CLOSE:
-            return await super()._place_order(
-                order_id, trading_pair, amount, trade_type, order_type, price, position_action, **kwargs)
+        async def send(action: PositionAction) -> Tuple[str, float]:
+            return await super(HyroPerpetualDerivative, self)._place_order(
+                order_id, trading_pair, amount, trade_type, order_type, price, action, **kwargs)
 
-        # Any failure to read the account ends up here as an exception, and the order is not sent.
-        await self._reserve_order(order_id, trading_pair, amount, price)
+        if position_action == PositionAction.CLOSE:
+            return await send(PositionAction.CLOSE)
+
+        # In one-way mode Hummingbot's strategies also close with PositionAction.OPEN, so what counts is the position.
+        # Such an order is sent as reduce-only: it is always allowed and can never open anything.
+        position = await self._current_position(trading_pair, trade_type, position_action)
+        size = Decimal(position["size"] or "0")
+        only_closes = amount <= size and (position["side"] == "Buy") != (trade_type == TradeType.BUY)
+        if only_closes and order_type == OrderType.MARKET:
+            return await send(PositionAction.CLOSE)
         try:
-            result = await super()._place_order(
-                order_id, trading_pair, amount, trade_type, order_type, price, position_action, **kwargs)
+            # Any failure to read the account ends up here as an exception, and nothing is opened.
+            await self._reserve_order(
+                order_id, trading_pair, amount, trade_type, price, position_action, Decimal(position["leverage"]))
+        except Exception as refusal:
+            if only_closes:
+                return await send(PositionAction.CLOSE)
+            # The base class only shows a general message, which blames the API key.
+            self.logger().warning(f"{trade_type.name} {amount} {trading_pair} was not sent. {refusal}")
+            raise
+        try:
+            result = await send(position_action)
         except BaseException:
             self._recent_orders.pop(order_id, None)
             raise
-        value, margin, _ = self._recent_orders[order_id]
-        self._recent_orders[order_id] = (value, margin, time.monotonic())
+        self._recent_orders[order_id] = replace(self._recent_orders[order_id], accepted=time.monotonic())
         return result
 
-    async def _reserve_order(self, order_id: str, trading_pair: str, amount: Decimal, price: Decimal):
+    async def _reserve_order(
+        self,
+        order_id: str,
+        trading_pair: str,
+        amount: Decimal,
+        trade_type: TradeType,
+        price: Decimal,
+        position_action: PositionAction,
+        leverage: Decimal,
+    ):
         """Raises if the order would break a rule of the account, otherwise counts it until a reading includes it."""
         coin = trading_pair.split("-")[0]
         if not self.guard_settings.allows_coin(coin):
             raise IOError(f"Hyro guard: this account may only trade {self.guard_settings.coins}, not {coin}")
         # The first reading of the account is done alongside, the check below then finds it fresh.
-        leverage, last_price, _ = await asyncio.gather(
-            self._leverage(trading_pair), self._get_last_traded_price(trading_pair), self.account_status())
+        last_price, _ = await asyncio.gather(self._get_last_traded_price(trading_pair), self.account_status())
         if not price.is_finite() or price <= 0:
             price = Decimal(str(last_price))
-        value = amount * price
-        margin = value / leverage
+        order = PendingOrder(
+            key=(await self.exchange_symbol_associated_to_pair(trading_pair),
+                 self._get_position_idx(trade_type, position_action)),
+            is_buy=trade_type == TradeType.BUY, value=amount * price, leverage=leverage)
 
         for max_age in (CONSTANTS.ACCOUNT_STATUS_MAX_AGE, 0):
-            refusal = await self.loss_breach(max_age) or self._size_refusal(value, margin)
+            refusal = await self.loss_breach(max_age) or self._size_refusal(order)
             # Nothing is awaited between the check and this line, so orders sent together cannot overlook each other.
             if refusal is None:
-                self._recent_orders[order_id] = (value, margin, float("inf"))
+                self._recent_orders[order_id] = order
                 return
             # Orders cancelled or closed since the last reading may have made room.
         raise IOError(f"Hyro guard: new positions are blocked, {refusal}")
 
-    def _size_refusal(self, value: Decimal, margin: Decimal) -> Optional[str]:
+    def _size_refusal(self, order: PendingOrder) -> Optional[str]:
         settings, status = self.guard_settings, self._account_status
         if settings.daily_profit_stop is not None and status.closed_profit >= settings.daily_profit_stop:
             return f"today's closed profit has reached {settings.daily_profit_stop:.2f} USDT"
-        value += status.position_value + sum(order[0] for order in self._recent_orders.values())
+        value, margin = value_and_margin(status, [*self._recent_orders.values(), order])
         if value > settings.position_value_limit:
             return f"all positions would be worth {value:.2f} USDT, more than {settings.position_value_limit:.2f}"
-        margin += status.margin + sum(order[1] for order in self._recent_orders.values())
         if margin > settings.margin_limit:
             return f"{margin:.2f} USDT of margin would be in use, more than {settings.margin_limit:.2f}"
         return None
 
-    async def _leverage(self, trading_pair: str) -> Decimal:
+    async def _current_position(
+        self, trading_pair: str, trade_type: TradeType, position_action: PositionAction
+    ) -> Dict[str, Any]:
+        """The position the order would change. Its size is 0 if there is none."""
         response = await self._api_get(
             path_url=BYBIT_CONSTANTS.GET_POSITIONS_PATH_URL,
             params={"category": "linear", "symbol": await self.exchange_symbol_associated_to_pair(trading_pair)},
             is_auth_required=True,
             trading_pair=trading_pair)
         self._validate_exchange_response(response)
-        return min(Decimal(position["leverage"]) for position in response["result"]["list"])
+        position_idx = self._get_position_idx(trade_type, position_action)
+        return next(position for position in response["result"]["list"] if int(position["positionIdx"]) == position_idx)
 
     async def loss_breach(self, max_age: float = CONSTANTS.ACCOUNT_STATUS_MAX_AGE) -> Optional[str]:
         """Why trading is blocked, or None. A limit that was reached keeps trading blocked until 00:00 UTC."""
@@ -341,7 +373,7 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
                 self._account_status = await self._request_account_status(positions, orders)
                 self._account_status_time = started
                 self._recent_orders = {
-                    order_id: order for order_id, order in self._recent_orders.items() if order[2] >= started}
+                    order_id: order for order_id, order in self._recent_orders.items() if order.accepted >= started}
                 if self._account_status.breach:
                     self._breached_day = self._today()
                 await self._place_stops(positions)
@@ -396,8 +428,7 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
             total_loss=settings.starting_balance - equity,
             total_limit=settings.allowance(settings.total_loss_pct),
             closed_profit=sum((Decimal(trade["netPnl"]) for trade in closed_today), Decimal("0")),
-            position_value=open_order_value(orders) + sum(
-                (Decimal(position["positionValue"]) for position in positions), Decimal("0")),
+            exposures=read_exposures(positions, orders),
             margin=Decimal(account["totalInitialMargin"]))
 
     async def _midnight_price(self, symbol: str, midnight: int) -> Decimal:
