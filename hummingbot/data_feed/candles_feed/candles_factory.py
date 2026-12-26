@@ -25,6 +25,7 @@ from hummingbot.data_feed.candles_feed.hyperliquid_perpetual_candles.hyperliquid
     HyperliquidPerpetualCandles,
 )
 from hummingbot.data_feed.candles_feed.hyperliquid_spot_candles.hyperliquid_spot_candles import HyperliquidSpotCandles
+from hummingbot.data_feed.candles_feed.hyro_perpetual_candles.hyro_perpetual_candles import HyroPerpetualCandles
 from hummingbot.data_feed.candles_feed.kraken_spot_candles.kraken_spot_candles import KrakenSpotCandles
 from hummingbot.data_feed.candles_feed.kucoin_perpetual_candles.kucoin_perpetual_candles import KucoinPerpetualCandles
 from hummingbot.data_feed.candles_feed.kucoin_spot_candles.kucoin_spot_candles import KucoinSpotCandles
@@ -78,6 +79,7 @@ class CandlesFactory:
         "bybit_perpetual": BybitPerpetualCandles,
         "hyperliquid": HyperliquidSpotCandles,
         "hyperliquid_perpetual": HyperliquidPerpetualCandles,
+        "hyro_perpetual": HyroPerpetualCandles,
         "dexalot": DexalotSpotCandles,
         "evedex_perpetual": EvedexPerpetualCandles,
         "bitmart_perpetual": BitmartPerpetualCandles,

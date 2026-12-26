@@ -1,0 +1,41 @@
+from hummingbot.connector.derivative.bybit_perpetual import bybit_perpetual_constants as BYBIT_CONSTANTS
+from hummingbot.core.api_throttler.data_types import LinkedLimitWeightPair, RateLimit
+from hummingbot.core.data_type.common import PositionMode
+from hummingbot.core.data_type.in_flight_order import OrderState
+
+EXCHANGE_NAME = "hyro_perpetual"
+
+# The Hyro URLs live next to Bybit's, keyed by this domain, in bybit_perpetual_constants.
+DEFAULT_DOMAIN = "hyro_perpetual"
+
+COLLATERAL_TOKEN = "USDT"
+
+# Without an explicit limit Hyro returns only 25 levels.
+ORDER_BOOK_SNAPSHOT_DEPTH = 200
+
+# The inherited request helpers index every endpoint by market, so both keys are needed.
+ACCOUNT_INFO_PATH_URL = {
+    BYBIT_CONSTANTS.LINEAR_MARKET: "v5/account/info",
+    BYBIT_CONSTANTS.NON_LINEAR_MARKET: "v5/account/info"}
+ORDER_HISTORY_PATH_URL = {
+    BYBIT_CONSTANTS.LINEAR_MARKET: "v5/order/history",
+    BYBIT_CONSTANTS.NON_LINEAR_MARKET: "v5/order/history"}
+
+RATE_LIMITS = [
+    RateLimit(limit_id=path_url[BYBIT_CONSTANTS.LINEAR_MARKET], limit=10, time_interval=1,
+              linked_limits=[LinkedLimitWeightPair(BYBIT_CONSTANTS.GET_LIMIT_ID)])
+    for path_url in (ACCOUNT_INFO_PATH_URL, ORDER_HISTORY_PATH_URL)
+]
+
+POSITION_MODES = {
+    BYBIT_CONSTANTS.POSITION_MODE_API_ONEWAY: PositionMode.ONEWAY,
+    BYBIT_CONSTANTS.POSITION_MODE_API_HEDGE: PositionMode.HEDGE,
+}
+
+ORDER_STATE = {
+    **BYBIT_CONSTANTS.ORDER_STATE,
+    "Untriggered": OrderState.OPEN,
+    "Triggered": OrderState.OPEN,
+    "PartiallyFilledCanceled": OrderState.CANCELED,
+    "Deactivated": OrderState.CANCELED,
+}

@@ -1,0 +1,61 @@
+name: Hyro image
+
+# Builds ghcr.io/<owner>/hummingbot:hyro. The API only recognises bot containers whose image is named
+# "<something>/hummingbot:<tag>", so keep the repository name.
+on:
+  push:
+    branches: [hyro]
+  workflow_dispatch:
+
+concurrency:
+  group: hyro-image
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/hummingbot
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          build-args: |
+            BRANCH=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:hyro
+            ${{ env.IMAGE }}:hyro-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Test the connector inside the image
+        run: |
+          docker run --rm --entrypoint python -v "$PWD/test:/home/hummingbot/test:ro" "$IMAGE:hyro" \
+            -m pytest -q -p no:cacheprovider \
+            test/hummingbot/connector/derivative/hyro_perpetual \
+            test/hummingbot/connector/derivative/bybit_perpetual \
+            test/hummingbot/data_feed/candles_feed/hyro_perpetual_candles
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        run: docker push --all-tags "$IMAGE"
