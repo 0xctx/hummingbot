@@ -17,9 +17,10 @@ from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_api_order_boo
 )
 from hummingbot.connector.derivative.hyro_perpetual.hyro_perpetual_guard import (
     DAY_MS,
+    AccountStatus,
     GuardSettings,
-    LossStatus,
     held_over_midnight,
+    open_order_value,
     opening_equity,
 )
 from hummingbot.connector.derivative.position import Position
@@ -48,14 +49,16 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         trading_pairs: Optional[List[str]] = None,
         trading_required: bool = True,
         domain: str = CONSTANTS.DEFAULT_DOMAIN,
+        **guard_settings: Any,
     ):
-        self.guard_settings = GuardSettings.from_env()
+        self.guard_settings = GuardSettings.parse(guard_settings)
         self._rate_limited_pairs = set(trading_pairs or [])
-        self._loss_lock = asyncio.Lock()
-        self._loss_status: Optional[LossStatus] = None
-        self._loss_status_time = float("-inf")
+        self._status_lock = asyncio.Lock()
+        self._account_status: Optional[AccountStatus] = None
+        self._account_status_time = float("-inf")
         self._breached_day: Optional[int] = None
-        self._peak_equity: Tuple[int, Decimal] = (0, Decimal("0"))
+        # Orders the last reading of the account may not include yet: value, margin and when they were accepted.
+        self._recent_orders: Dict[str, Tuple[Decimal, Decimal, float]] = {}
         self._midnight_prices: Dict[Tuple[int, str], Decimal] = {}
         self._own_stops: Dict[Tuple[str, int], Decimal] = {}
         super().__init__(
@@ -252,17 +255,68 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
         position_action: PositionAction = PositionAction.NIL,
         **kwargs,
     ) -> Tuple[str, float]:
-        if position_action != PositionAction.CLOSE:
-            # Any failure to read the losses also ends up here as an exception, and the order is not sent.
-            breach = await self.loss_breach()
-            if breach:
-                raise IOError(f"Hyro guard: new positions are blocked, {breach}")
-        return await super()._place_order(
-            order_id, trading_pair, amount, trade_type, order_type, price, position_action, **kwargs)
+        if position_action == PositionAction.CLOSE:
+            return await super()._place_order(
+                order_id, trading_pair, amount, trade_type, order_type, price, position_action, **kwargs)
 
-    async def loss_breach(self, max_age: float = CONSTANTS.LOSS_STATUS_MAX_AGE) -> Optional[str]:
+        # Any failure to read the account ends up here as an exception, and the order is not sent.
+        await self._reserve_order(order_id, trading_pair, amount, price)
+        try:
+            result = await super()._place_order(
+                order_id, trading_pair, amount, trade_type, order_type, price, position_action, **kwargs)
+        except BaseException:
+            self._recent_orders.pop(order_id, None)
+            raise
+        value, margin, _ = self._recent_orders[order_id]
+        self._recent_orders[order_id] = (value, margin, time.monotonic())
+        return result
+
+    async def _reserve_order(self, order_id: str, trading_pair: str, amount: Decimal, price: Decimal):
+        """Raises if the order would break a rule of the account, otherwise counts it until a reading includes it."""
+        coin = trading_pair.split("-")[0]
+        if not self.guard_settings.allows_coin(coin):
+            raise IOError(f"Hyro guard: this account may only trade {self.guard_settings.coins}, not {coin}")
+        # The first reading of the account is done alongside, the check below then finds it fresh.
+        leverage, last_price, _ = await asyncio.gather(
+            self._leverage(trading_pair), self._get_last_traded_price(trading_pair), self.account_status())
+        if not price.is_finite() or price <= 0:
+            price = Decimal(str(last_price))
+        value = amount * price
+        margin = value / leverage
+
+        for max_age in (CONSTANTS.ACCOUNT_STATUS_MAX_AGE, 0):
+            refusal = await self.loss_breach(max_age) or self._size_refusal(value, margin)
+            # Nothing is awaited between the check and this line, so orders sent together cannot overlook each other.
+            if refusal is None:
+                self._recent_orders[order_id] = (value, margin, float("inf"))
+                return
+            # Orders cancelled or closed since the last reading may have made room.
+        raise IOError(f"Hyro guard: new positions are blocked, {refusal}")
+
+    def _size_refusal(self, value: Decimal, margin: Decimal) -> Optional[str]:
+        settings, status = self.guard_settings, self._account_status
+        if settings.daily_profit_stop is not None and status.closed_profit >= settings.daily_profit_stop:
+            return f"today's closed profit has reached {settings.daily_profit_stop:.2f} USDT"
+        value += status.position_value + sum(order[0] for order in self._recent_orders.values())
+        if value > settings.position_value_limit:
+            return f"all positions would be worth {value:.2f} USDT, more than {settings.position_value_limit:.2f}"
+        margin += status.margin + sum(order[1] for order in self._recent_orders.values())
+        if margin > settings.margin_limit:
+            return f"{margin:.2f} USDT of margin would be in use, more than {settings.margin_limit:.2f}"
+        return None
+
+    async def _leverage(self, trading_pair: str) -> Decimal:
+        response = await self._api_get(
+            path_url=BYBIT_CONSTANTS.GET_POSITIONS_PATH_URL,
+            params={"category": "linear", "symbol": await self.exchange_symbol_associated_to_pair(trading_pair)},
+            is_auth_required=True,
+            trading_pair=trading_pair)
+        self._validate_exchange_response(response)
+        return min(Decimal(position["leverage"]) for position in response["result"]["list"])
+
+    async def loss_breach(self, max_age: float = CONSTANTS.ACCOUNT_STATUS_MAX_AGE) -> Optional[str]:
         """Why trading is blocked, or None. A limit that was reached keeps trading blocked until 00:00 UTC."""
-        breach = (await self.loss_status(max_age)).breach
+        breach = (await self.account_status(max_age)).breach
         if breach is None and self._breached_day == self._today():
             return "a loss limit was reached earlier today (UTC)"
         return breach
@@ -271,21 +325,27 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
     def _today() -> int:
         return int(time.time() * 1000) // DAY_MS
 
-    async def loss_status(self, max_age: float = CONSTANTS.LOSS_STATUS_MAX_AGE) -> LossStatus:
-        """Losses against the guard's limits. Every refresh also makes sure that open positions have a stop on Hyro."""
+    async def account_status(self, max_age: float = CONSTANTS.ACCOUNT_STATUS_MAX_AGE) -> AccountStatus:
+        """The account against the guard's limits. Every refresh also makes sure that open positions have a stop on Hyro."""
         if not self.guard_settings.starting_balance:
-            raise ValueError("Hyro guard: set HYRO_STARTING_BALANCE to the starting balance of the Hyro account")
+            raise ValueError("Hyro guard: add the key again with the starting_balance of this Hyro account")
         oldest = time.monotonic() - max_age
-        async with self._loss_lock:
-            if self._loss_status is None or self._loss_status_time < oldest:
+        async with self._status_lock:
+            if self._account_status is None or self._account_status_time < oldest:
                 started = time.monotonic()
+                # Orders first: one that fills in between is then counted twice instead of not at all.
+                orders = await self._guard_pages(
+                    BYBIT_CONSTANTS.QUERY_ACTIVE_ORDER_PATH_URL,
+                    {"settleCoin": CONSTANTS.COLLATERAL_TOKEN, "limit": 50})
                 positions = await self._open_positions()
-                self._loss_status = await self._request_loss_status(positions)
-                self._loss_status_time = started
-                if self._loss_status.breach:
+                self._account_status = await self._request_account_status(positions, orders)
+                self._account_status_time = started
+                self._recent_orders = {
+                    order_id: order for order_id, order in self._recent_orders.items() if order[2] >= started}
+                if self._account_status.breach:
                     self._breached_day = self._today()
                 await self._place_stops(positions)
-            return self._loss_status
+            return self._account_status
 
     async def close_everything(self) -> int:
         """Cancels all orders and closes all positions of the account, whoever opened them. Returns how many were open."""
@@ -297,7 +357,7 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
 
     async def _refresh_after_position_event(self):
         try:
-            await self.loss_status(max_age=0)
+            await self.account_status(max_age=0)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -308,35 +368,37 @@ class HyroPerpetualDerivative(BybitPerpetualDerivative):
             BYBIT_CONSTANTS.GET_POSITIONS_PATH_URL, {"settleCoin": CONSTANTS.COLLATERAL_TOKEN, "limit": 200})
         return [position for position in positions if Decimal(position["size"] or "0")]
 
-    async def _request_loss_status(self, positions: List[Dict[str, Any]]) -> LossStatus:
+    async def _request_account_status(
+        self, positions: List[Dict[str, Any]], orders: List[Dict[str, Any]]
+    ) -> AccountStatus:
         today = self._today()
         midnight = today * DAY_MS
-        response = await self._api_get(
-            path_url=BYBIT_CONSTANTS.GET_WALLET_BALANCE_PATH_URL,
-            params={"accountType": "UNIFIED"},
-            is_auth_required=True)
+        response, closed_today = await asyncio.gather(
+            self._api_get(
+                path_url=BYBIT_CONSTANTS.GET_WALLET_BALANCE_PATH_URL,
+                params={"accountType": "UNIFIED"},
+                is_auth_required=True),
+            # Newest first. Hyro ignores startTime here.
+            self._guard_pages(
+                CONSTANTS.CLOSED_PNL_PATH_URL, {"limit": 100},
+                keep=lambda trade: int(trade["updatedTime"]) >= midnight))
         self._validate_exchange_response(response)
         account = response["result"]["list"][0]
         equity = Decimal(account["totalEquity"])
-
-        # Newest first. Hyro ignores startTime here.
-        closed_today = await self._guard_pages(
-            CONSTANTS.CLOSED_PNL_PATH_URL, {"limit": 100}, keep=lambda trade: int(trade["updatedTime"]) >= midnight)
         held = held_over_midnight(positions, closed_today, midnight)
         prices = {symbol: await self._midnight_price(symbol, midnight) for symbol, _, _ in held}
         reference = opening_equity(Decimal(account["totalWalletBalance"]), closed_today, held, prices)
 
-        if self.guard_settings.trailing_drawdown:
-            peak_day, peak = self._peak_equity
-            reference = max(reference, equity, peak if peak_day == today else reference)
-            self._peak_equity = (today, reference)
-
         settings = self.guard_settings
-        return LossStatus(
+        return AccountStatus(
             daily_loss=reference - equity,
             daily_limit=settings.allowance(settings.daily_loss_pct),
             total_loss=settings.starting_balance - equity,
-            total_limit=settings.allowance(settings.total_loss_pct))
+            total_limit=settings.allowance(settings.total_loss_pct),
+            closed_profit=sum((Decimal(trade["netPnl"]) for trade in closed_today), Decimal("0")),
+            position_value=open_order_value(orders) + sum(
+                (Decimal(position["positionValue"]) for position in positions), Decimal("0")),
+            margin=Decimal(account["totalInitialMargin"]))
 
     async def _midnight_price(self, symbol: str, midnight: int) -> Decimal:
         key = (midnight, symbol)

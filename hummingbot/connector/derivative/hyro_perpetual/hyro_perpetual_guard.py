@@ -1,48 +1,60 @@
 """
-HyroTrader's loss rules. Everything is worked out from the account itself, so the API and every bot container reach
-the same answer without sharing state, also after a restart.
+The rules of a HyroTrader account. Its limits are saved with its API key and everything else is read from the account
+itself, so the API and every bot container reach the same answer without sharing state, also after a restart.
 """
-import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 DAY_MS = 24 * 60 * 60 * 1000
 
+# Hyro's limits for funded accounts, in % of the starting balance, less a margin for price moves between two readings.
+# They are not required during an evaluation, but keeping to them from the start avoids a surprise when funded.
+MAX_MARGIN_PCT = Decimal("25") * Decimal("0.9")
+MAX_POSITION_VALUE_PCT = Decimal("200") * Decimal("0.9")
+
+ALL_COINS = "ALL"
+
 
 @dataclass(frozen=True)
 class GuardSettings:
-    """Each field is read from the environment variable HYRO_<FIELD>. Percentages refer to the starting balance."""
+    """Percentages refer to the starting balance. The defaults fit Hyro's strictest programme."""
 
-    starting_balance: Decimal = Decimal("0")  # Has no default: without it no position can be opened.
-    daily_loss_pct: Decimal = Decimal("5")
-    total_loss_pct: Decimal = Decimal("10")
-    trade_loss_pct: Decimal = Decimal("3")
+    starting_balance: Decimal = Decimal("0")  # Without it no position can be opened.
+    daily_loss_pct: Decimal = Decimal("3")
+    total_loss_pct: Decimal = Decimal("5")
+    trade_loss_pct: Decimal = Decimal("1")
     # How much of those three allowances may be used, which leaves room for fees and slippage.
     guard_pct: Decimal = Decimal("60")
     # The widest distance between the entry price and the stop kept on Hyro.
     stop_loss_pct: Decimal = Decimal("5")
-    # Hyro's "dynamic" drawdown is measured from the day's highest equity instead of its opening equity.
-    trailing_drawdown: Decimal = Decimal("0")
+    # Closed profit of a day after which no new position is opened. 0 turns it off.
+    daily_profit_stop_pct: Decimal = Decimal("4")
+    # Value of all positions and open orders together, in USDT. 0 leaves only the limit for funded accounts.
+    max_position_value: Decimal = Decimal("0")
+    coins: str = "BTC,ETH"
 
     @classmethod
-    def from_env(cls) -> "GuardSettings":
-        values = {}
-        for field in fields(cls):
-            name = f"HYRO_{field.name.upper()}"
-            text = os.environ.get(name, "").strip()
+    def parse(cls, values: Dict[str, Any]) -> "GuardSettings":
+        """Empty values mean the default: that is what connectors for public data are created with."""
+        parsed = {}
+        for name, value in values.items():
+            text = "" if value is None else str(value).strip()
             if not text:
                 continue
-            limit = Decimal("Infinity") if field.name == "starting_balance" else Decimal("100")
+            if name == "coins":
+                parsed[name] = text
+                continue
+            limit = Decimal("100") if name.endswith("_pct") else Decimal("Infinity")
             try:
-                value = Decimal(text)
-                valid = value.is_finite() and Decimal("0") <= value <= limit
+                number = Decimal(text)
+                valid = number.is_finite() and Decimal("0") <= number <= limit
             except ArithmeticError:
                 valid = False
             if not valid:
                 raise ValueError(f"{name} must be a number from 0 to {limit}, not {text!r}")
-            values[field.name] = value
-        return cls(**values)
+            parsed[name] = number
+        return cls(**parsed)
 
     def allowance(self, pct: Decimal) -> Decimal:
         return self.starting_balance * pct / 100 * self.guard_pct / 100
@@ -51,13 +63,36 @@ class GuardSettings:
         distance = min(self.stop_loss_pct / 100, self.allowance(self.trade_loss_pct) / (entry_price * size))
         return entry_price * (1 - distance if is_long else 1 + distance)
 
+    @property
+    def coin_list(self) -> List[str]:
+        return [coin.strip().upper() for coin in self.coins.split(",") if coin.strip()]
+
+    def allows_coin(self, coin: str) -> bool:
+        return ALL_COINS in self.coin_list or coin.upper() in self.coin_list
+
+    @property
+    def position_value_limit(self) -> Decimal:
+        funded_limit = self.starting_balance * MAX_POSITION_VALUE_PCT / 100
+        return min(funded_limit, self.max_position_value) if self.max_position_value else funded_limit
+
+    @property
+    def margin_limit(self) -> Decimal:
+        return self.starting_balance * MAX_MARGIN_PCT / 100
+
+    @property
+    def daily_profit_stop(self) -> Optional[Decimal]:
+        return self.starting_balance * self.daily_profit_stop_pct / 100 if self.daily_profit_stop_pct else None
+
 
 @dataclass(frozen=True)
-class LossStatus:
+class AccountStatus:
     daily_loss: Decimal
     daily_limit: Decimal
     total_loss: Decimal
     total_limit: Decimal
+    closed_profit: Decimal  # Of today.
+    position_value: Decimal  # Includes open orders, like the margin.
+    margin: Decimal
 
     @property
     def breach(self) -> Optional[str]:
@@ -66,6 +101,13 @@ class LossStatus:
         if self.daily_loss >= self.daily_limit:
             return f"today's loss {self.daily_loss:.2f} USDT has reached the guard's limit of {self.daily_limit:.2f}"
         return None
+
+
+def open_order_value(orders: List[Dict[str, Any]]) -> Decimal:
+    """Value of the orders that could still open a position."""
+    return sum(
+        (Decimal(order["leavesQty"] or "0") * Decimal(order["price"] or order["triggerPrice"] or "0")
+         for order in orders if not order["reduceOnly"]), Decimal("0"))
 
 
 def held_over_midnight(
